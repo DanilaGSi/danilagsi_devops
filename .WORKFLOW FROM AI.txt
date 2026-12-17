@@ -1,0 +1,250 @@
+
+я хочу сделать простейший пример проекта для понимания работы devops инженера.
+давай сделаем 
+1. элементарный микросервис который будет выводить слово привет, кнопку ОК и при нажатии этой кнопки писать привет ОК.
+2. зальём этот код в гитхаб репозиторий
+3. превратим его в контейнер
+4. через терраформа в aws создадим что нужно что бы ранить этот контейнер
+4. далее через гитхаб экшнс мы должны залить это всё дело в aws  и запустить
+
+кстати, правильно ли я описал пошагово процесс или что то упустил?
+
+Ты описал классический и абсолютно правильный CI/CD пайплайн (непрерывная интеграция и доставка). В реальной жизни работа DevOps-инженера строится именно вокруг этой логики.
+
+
+Что дополнено в твоём плане:
+
+1. Хранилище для контейнеров (Registry). Перед тем как AWS запустит контейнер, собранный образ нужно куда-то положить. В AWS для этого используется ECR (Elastic Container Registry). Его мы создадим через Terraform.
+2. Выбор сервиса запуска в AWS. Чтобы не настраивать полноценный сервер или сложный Kubernetes (EKS) ради одной кнопки, для такого пет-проекта лучше всего использовать AWS App Runner или AWS ECS (на базе Fargate). Они сами запустят контейнер и дадут публичную ссылку.
+3. Права доступа (IAM). Чтобы GitHub Actions мог пушить образ в AWS и обновлять сервис, нужно настроить права доступа (секреты и ключи в GitHub).
+
+Шаг 1. Пишем микросервис (Python + Flask)
+
+Создай на компьютере папку DANILAGSI DEVOPS и положи туда два файла.
+1. app.py — сам веб-сервис:
+python
+from flask import Flask, render_template_string
+
+app = Flask(__name__)
+
+HTML = """
+<!DOCTYPE html>
+<html>
+<head><title>DevOps Demo</title></head>
+<body style="font-family: sans-serif; text-align: center; margin-top: 100px;">
+    <h1 id="text">Привет</h1>
+    <button onclick="document.getElementById('text').innerText = 'Привет ОК'" style="padding: 10px 20px; font-size: 16px;">ОК</button>
+</body>
+</html>
+"""
+
+@app.route("/")
+def index():
+    return render_template_string(HTML)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080)
+Use code with caution.
+2. requirements.txt — зависимости:
+text
+flask==3.1.0
+Use code with caution.
+
+Шаг 2. Упаковываем в контейнер (Docker)
+
+В папку DANILAGSI DEVOPS добавь файл Dockerfile (без расширения), который объяснит Docker, как собрать твой код:
+dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app.py .
+
+EXPOSE 8080
+CMD ["python", "app.py"]
+Use code with caution.
+
+Шаг 3. Готовим инфраструктуру (Terraform)
+
+Создай внутри DANILAGSI DEVOPS папку terraform и положи туда файл main.tf. Этот код создаст в AWS реестр для образов (ECR):
+hcl
+provider "aws" {
+  region = "eu-central-1" # Франкфурт
+}
+
+resource "aws_ecr_repository" "app_repo" {
+  name                 = "danilagsi_devops"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true # Чтобы легко удалить после тестов
+}
+
+output "ecr_repository_url" {
+  value = aws_ecr_repository.app_repo.repository_url
+}
+Use code with caution.
+
+Шаг 4. Настраиваем автоматизацию (GitHub Actions)
+
+Создай в корне DANILAGSI DEVOPS папки .github/workflows/ и файл deploy.yml. При каждом git push в ветку main этот скрипт будет сам собирать Docker-образ и отправлять его в AWS:
+yaml
+name: Build and Push to AWS ECR
+
+on:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачиваем код
+        uses: actions/checkout@v4
+
+      - name: Авторизуемся в AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-central-1
+
+      - name: Входим в Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Собираем и пушим Docker-образ
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: danilagsi_devops
+          IMAGE_TAG: latest
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+Use code with caution.
+
+Итоговая структура твоей папки:
+
+Show Code
+Download diagram SVG
+Чтобы мы могли двигаться дальше и запустить проект, подскажи:
+• Есть ли у тебя уже аккаунт в AWS и установленные Docker и Terraform?
+• С какого шага начнём — проверим Docker локально или сразу перейдём к настройке AWS и Terraform?
+
+
+
+
+
+
+
+Отлично, значит можно сразу переходить к сборке и деплою.
+Чтобы всё прошло гладко без ошибок доступа и зависимостей, будем двигаться в правильном инженерном порядке: сначала проверим контейнер локально, затем создадим реестр в AWS, загрузим туда первый образ через GitHub и, наконец, поднимем сам сервис, который выдаст рабочую ссылку в интернете.
+
+Этап 1. Локальная проверка Docker
+
+Открой терминал в папке DANILAGSI DEVOPS (обрати внимание на кавычки в путях из-за пробела в названии папки) и выполни две команды:
+bash
+# 1. Собираем образ локально
+docker build -t danilagsi_devops .
+
+# 2. Запускаем контейнер на порту 8080
+docker run -d -p 8080:8080 --name test-app danilagsi_devops
+Use code with caution.
+Открой в браузере http://localhost:8080. Если видишь кнопку «ОК» и при нажатии текст меняется на «Привет ОК» — контейнер работает идеально. Удали тестовый контейнер, чтобы он не мешал:
+bash
+docker rm -f test-app
+Use code with caution.
+
+Этап 2. Подготовка AWS (ключи и Terraform)
+
+1. Создай IAM-пользователя в AWS (в консоли AWS: IAM -> Users -> Create user).
+	• Дай ему права (для учебного теста проще всего прикрепить политику AdministratorAccess, в продакшене права выдаются точечно).
+	• Зайди в пользователя -> Security credentials -> Create access key (выбери Command Line Interface (CLI)).
+	• Сохрани Access Key ID и Secret Access Key — они понадобятся и для твоего ПК, и для GitHub.
+2. Авторизуй Terraform на своём компьютере. В терминале введи aws configure (или задай переменные окружения):bash
+export AWS_ACCESS_KEY_ID="твой_ключ"
+export AWS_SECRET_ACCESS_KEY="твой_секретный_ключ"
+export AWS_DEFAULT_REGION="eu-central-1"
+Use code with caution.
+(Для Windows PowerShell используй $env:AWS_ACCESS_KEY_ID="твой_ключ" и так далее).
+3. Создай репозиторий ECR через Terraform:bash
+cd terraform
+terraform init
+terraform apply -auto-approve
+Use code with caution.
+После выполнения в консоли появится ecr_repository_url. Реестр в облаке готов.
+
+Этап 3. Настройка GitHub и первый пуш образа
+
+1. Создай новый пустой репозиторий на GitHub.
+2. Зайди в настройки этого репозитория на GitHub: Settings -> Secrets and variables -> Actions -> New repository secret. Добавь два секрета:
+	• AWS_ACCESS_KEY_ID (значение твоего ключа)
+	• AWS_SECRET_ACCESS_KEY (значение секретного ключа)
+3. Вернись в корень папки DANILAGSI DEVOPS в терминале и отправь код в GitHub:bash
+cd ..
+git init
+git add .
+git commit -m "Initial commit"
+git branch -M main
+git remote add origin https://github.com
+git push -u origin main
+Use code with caution.
+4. Перейди во вкладку Actions на GitHub. Ты увидишь, как запустится пайплайн Build and Push to AWS ECR. Когда загорится зелёная галочка — твой образ лежит в облаке AWS.
+
+Этап 4. Запуск контейнера в интернете (AWS App Runner)
+
+Теперь, когда образ физически лежит в ECR, мы можем добавить в Terraform создание самого сервиса, который запустит этот контейнер и даст публичный HTTPS-адрес.
+Добавь в конец файла terraform/main.tf следующий код:
+hcl
+# Роль, позволяющая App Runner скачивать образы из ECR
+resource "aws_iam_role" "apprunner_ecr_role" {
+  name = "danilagsi-apprunner-ecr-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action = "sts:AssumeRole"
+      Effect = "Allow"
+      Principal = {
+        Service = "https://amazonaws.com"
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "apprunner_ecr_policy" {
+  role       = aws_iam_role.apprunner_ecr_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess"
+}
+
+# Сам сервис, запускающий наш контейнер
+resource "aws_apprunner_service" "web_app" {
+  service_name = "danilagsi-hello-service"
+
+  source_configuration {
+    authentication_configuration {
+      access_role_arn = aws_iam_role.apprunner_ecr_role.arn
+    }
+    image_repository {
+      image_configuration {
+        port = "8080"
+      }
+      image_identifier      = "${aws_ecr_repository.app_repo.repository_url}:latest"
+      image_repository_type = "ECR"
+    }
+    auto_deployments_enabled = true # Автообновление при новом пуше в ECR!
+  }
+}
+
+output "live_app_url" {
+  value = "https://${aws_apprunner_service.web_app.service_url}"
+}
+Use code with caution.
+Примени изменения:
+bash
+cd terraform
+terraform apply -auto-approve
+Use code with caution.
+Через 2–3 минуты Terraform выведет live_app_url. Перейди по этой ссылке — твоё приложение работает в облаке AWS. Более того, благодаря параметру auto_deployments_enabled = true, при любом следующем изменении кода и git push сервис сам обновится через пару минут.
+(Важно: после того как наиграешься, не забудь выполнить terraform destroy -auto-approve в папке terraform, чтобы AWS не списывал деньги за работающий сервис).
+На каком из этих этапов ты сейчас находишься или нужна ли помощь с настройкой прав в AWS / первым запуском Terraform?
