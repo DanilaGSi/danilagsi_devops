@@ -335,3 +335,270 @@ Use code with caution.
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+Часть 1. Добавляем базу данных PostgreSQL (AWS RDS)
+
+Чтобы твоя кнопка «Нажми сюда» не просто меняла текст в браузере, а записывала каждый клик в настоящую базу данных, обновим код приложения и инфраструктуру.
+
+1. Обнови requirements.txt:
+
+text
+flask==3.1.0
+psycopg2-binary==2.9.10
+Use code with caution.
+
+2. Обнови app.py (добавляем счётчик кликов в PostgreSQL):
+
+python
+import os
+import psycopg2
+from flask import Flask, render_template_string, redirect, url_for
+
+app = Flask(__name__)
+DB_URL = os.environ.get("DATABASE_URL")
+
+def get_db_connection():
+    return psycopg2.connect(DB_URL)
+
+def init_db():
+    if not DB_URL:
+        return
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE IF NOT EXISTS clicks (id SERIAL PRIMARY KEY, count INT NOT NULL);")
+    cur.execute("SELECT count FROM clicks WHERE id = 1;")
+    if cur.fetchone() is None:
+        cur.execute("INSERT INTO clicks (id, count) VALUES (1, 0);")
+    conn.commit()
+    cur.close()
+    conn.close()
+
+HTML = """
+<!DOCTYPE html>
+<html>
+<head><title>DevOps Fullstack Demo</title></head>
+<body style="font-family: sans-serif; text-align: center; margin-top: 100px;">
+    <h1>Привет! Нажатий в базе: {{ count }}</h1>
+    <form action="/click" method="post">
+        <button type="submit" style="padding: 12px 24px; font-size: 18px; cursor: pointer;">Нажми ОК</button>
+    </form>
+</body>
+</html>
+"""
+
+@app.route("/")
+def index():
+    count = 0
+    if DB_URL:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT count FROM clicks WHERE id = 1;")
+        row = cur.fetchone()
+        if row:
+            count = row[0]
+        cur.close()
+        conn.close()
+    return render_template_string(HTML, count=count)
+
+@app.route("/click", methods=["POST"])
+def click():
+    if DB_URL:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("UPDATE clicks SET count = count + 1 WHERE id = 1;")
+        conn.commit()
+        cur.close()
+        conn.close()
+    return redirect(url_for("index"))
+
+if __name__ == "__main__":
+    init_db()
+    app.run(host="0.0.0.0", port=8080)
+Use code with caution.
+
+3. Добавляем RDS в terraform/main.tf (фрагмент для вставки):
+
+Чтобы база была защищена, создаём для неё отдельную Security Group (пускает трафик на порт 5432 только от контейнеров приложения) и передаём строку подключения через переменную окружения DATABASE_URL:
+hcl
+# Фаервол для базы данных PostgreSQL
+resource "aws_security_group" "rds_sg" {
+  name   = "danilagsi-rds-sg"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.ecs_sg.id]
+  }
+}
+
+resource "aws_db_subnet_group" "rds_subnets" {
+  name       = "danilagsi-db-subnet-group"
+  subnet_ids = [aws_subnet.public_a.id, aws_subnet.public_b.id]
+}
+
+resource "aws_db_instance" "postgres" {
+  identifier             = "danilagsi-db"
+  engine                 = "postgres"
+  engine_version         = "16"
+  instance_class         = "db.t3.micro"
+  allocated_storage      = 20
+  db_name                = "devopsdb"
+  username               = "adminuser"
+  password               = "SuperSecretPassword123!" # В продакшене храним в AWS Secrets Manager
+  db_subnet_group_name   = aws_db_subnet_group.rds_subnets.name
+  vpc_security_group_ids = [aws_security_group.rds_sg.id]
+  skip_final_snapshot    = true
+  publicly_accessible    = false
+}
+Use code with caution.
+А в aws_ecs_task_definition внутрь блока container_definitions добавляется параметр:
+hcl
+environment = [
+  {
+    name  = "DATABASE_URL"
+    value = "postgresql://adminuser:SuperSecretPassword123!@${aws_db_instance.postgres.endpoint}/devopsdb"
+  }
+]
+Use code with caution.
+
+Часть 2. Переезд на Kubernetes (AWS EKS)
+
+В реальных компаниях вместо ECS часто используют Kubernetes (EKS). Для этого создаётся папка k8s/ в корне репозитория с двумя манифестами: deployment.yaml (описывает, сколько копий контейнера держать запущенными) и service.yaml (автоматически создаёт Load Balancer в AWS).
+
+1. Файл k8s/deployment.yaml:
+
+yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: danilagsi-app
+spec:
+  replicas: 2 # Запускаем сразу 2 реплики для отказоустойчивости!
+  selector:
+    matchLabels:
+      app: danilagsi-app
+  template:
+    metadata:
+      labels:
+        app: danilagsi-app
+    spec:
+      containers:
+      - name: hello-app
+        image: https://amazonaws.com
+        ports:
+        - containerPort: 8080
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: db-secret
+              key: url
+Use code with caution.
+
+2. Файл k8s/service.yaml:
+
+yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: danilagsi-service
+spec:
+  type: LoadBalancer # Kubernetes сам закажет Load Balancer у AWS
+  selector:
+    app: danilagsi-app
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8080
+Use code with caution.
+
+3. Как деплоится в Kubernetes из GitHub Actions:
+
+В .github/workflows/deploy.yml вместо aws ecs update-service используются две стандартные команды:
+yaml
+aws eks update-kubeconfig --region us-east-1 --name danilagsi-eks-cluster
+kubectl apply -f k8s/
+kubectl rollout restart deployment/danilagsi-app
+Use code with caution.
+(Для поднятия самого кластера EKS в Terraform используется официальный модуль terraform-aws-modules/eks/aws — он разворачивается около 12–15 минут).
+
+Часть 3. Готовый README.md для твоего GitHub-портфолио
+
+Сохрани этот текст в файл README.md в корне папки DANILAGSI DEVOPS и запушь в репозиторий — рекрутеры и тимлиды сразу увидят системный инженерный подход:
+markdown
+# End-to-End Cloud-Native CI/CD Pipeline on AWS
+
+Демонстрационный fullstack DevOps-проект, реализующий полный цикл автоматической сборки, тестирования и доставки контейнеризированного микросервиса в облачную инфраструктуру AWS с использованием подхода Infrastructure as Code (IaC).
+
+## 🏗 Архитектура решения
+
+```text
+[Developer] ──(git push)──> [GitHub Actions CI/CD]
+                                    │
+                        (1. Build & Push Docker Image)
+                                    ▼
+                             [Amazon ECR]
+                                    │
+                        (2. Rolling Update / Deploy)
+                                    ▼
+[Users] ──(HTTP:80)──> [Application Load Balancer]
+                                    │
+                           (VPC Multi-AZ Network)
+                                    ▼
+                     [Amazon ECS Fargate / EKS Pods]
+                                    │
+                            (TCP:5432 Private)
+                                    ▼
+                        [Amazon RDS (PostgreSQL)]
+```
+
+## 🛠 Технологический стек
+* **Приложение:** Python 3.12, Flask, Psycopg2
+* **Контейнеризация:** Docker (`python:3.12-slim`), Amazon ECR
+* **CI/CD:** GitHub Actions (автоматическая сборка, тегирование и Zero-Downtime деплой)
+* **Infrastructure as Code:** Terraform (модульное управление сетью, правами и вычислениями)
+* **Облако (AWS):**
+  * **Сеть:** Custom VPC, Public/Private Subnets (Multi-AZ), Internet Gateway, Security Groups (изоляция трафика по принципу минимальных привилегий).
+  * **Вычисления и балансировка:** Application Load Balancer (ALB), ECS Fargate / Kubernetes (EKS).
+  * **База данных:** Amazon RDS (PostgreSQL 16).
+  * **Безопасность:** IAM Roles & Policies, GitHub Secrets, изоляция БД от публичного доступа.
+
+## 🚀 Как развернуть проект с нуля
+
+### 1. Развёртывание инфраструктуры (Terraform)
+```bash
+cd terraform
+terraform init
+terraform apply -auto-approve
+```
+
+### 2. Настройка CI/CD (GitHub Secrets)
+В настройках репозитория (`Settings -> Secrets and variables -> Actions`) необходимо добавить:
+* `AWS_ACCESS_KEY_ID`
+* `AWS_SECRET_ACCESS_KEY`
+
+При каждом `git push` в ветку `main` пайплайн автоматически пересобирает образ, загружает его в ECR и обновляет работающие контейнеры без простоя.
+
+### 3. Удаление инфраструктуры
+```bash
+cd terraform
+terraform destroy -auto-approve
+```
+Use code with caution.
+Проект получился полноценным и готовым для резюме! Какой следующий этап разберём подробнее на практике:
+
+
