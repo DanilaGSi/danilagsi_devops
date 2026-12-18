@@ -5,10 +5,17 @@ app = Flask(__name__)
 HTML = """
 <!DOCTYPE html>
 <html>
-<head><title>DevOps Demo</title></head>
+<head><title>DanilaGSI Demo</title></head>
 <body style="font-family: sans-serif; text-align: center; margin-top: 100px;">
     <h1 id="text">Привет</h1>
-    <button onclick="document.getElementById('text').innerText = 'Привет изменениям'" style="padding: 10px 20px; font-size: 16px;">Нажми сюда</button>
+    <button onclick="updateText()" style="padding: 10px 20px; font-size: 16px;">Нажми сюда</button>
+
+    <script>
+        function updateText() {
+            const now = new Date().toLocaleString('ru-RU');
+            document.getElementById('text').innerText = 'Привет изменениям в ' + now;
+        }
+    </script>
 </body>
 </html>
 """
