@@ -71,19 +71,117 @@ Use code with caution.
 Создай внутри DANILAGSI DEVOPS папку terraform и положи туда файл main.tf. Этот код создаст в AWS реестр для образов (ECR):
 hcl
 provider "aws" {
-  region = "eu-central-1" # Франкфурт
+  region = "us-east-1"
+}
+
+resource "aws_vpc" "main" {
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+}
+
+resource "aws_internet_gateway" "gw" {
+  vpc_id = aws_vpc.main.id
+}
+
+resource "aws_subnet" "public" {
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = "10.0.1.0/24"
+  map_public_ip_on_launch = true
+}
+
+resource "aws_route_table" "rt" {
+  vpc_id = aws_vpc.main.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.gw.id
+  }
+}
+
+resource "aws_route_table_association" "rta" {
+  subnet_id      = aws_subnet.public.id
+  route_table_id = aws_route_table.rt.id
 }
 
 resource "aws_ecr_repository" "app_repo" {
   name                 = "danilagsi_devops"
   image_tag_mutability = "MUTABLE"
-  force_delete         = true # Чтобы легко удалить после тестов
+  force_delete         = true
 }
 
-output "ecr_repository_url" {
-  value = aws_ecr_repository.app_repo.repository_url
+resource "aws_security_group" "ecs_sg" {
+  name   = "danilagsi-ecs-sg"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    from_port   = 8080
+    to_port     = 8080
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 }
-Use code with caution.
+
+resource "aws_iam_role" "ecs_task_execution_role" {
+  name = "danilagsi-ecs-exec-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { Service = "https://amazonaws.com" }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_exec_policy" {
+  role       = aws_iam_role.ecs_task_execution_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_ecs_cluster" "main" {
+  name = "danilagsi-cluster"
+}
+
+resource "aws_ecs_task_definition" "app" {
+  family                   = "danilagsi-task"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "512"
+  execution_role_arn       = aws_iam_role.ecs_task_execution_role.arn
+
+  container_definitions = jsonencode([{
+    name      = "hello-app"
+    image     = "${aws_ecr_repository.app_repo.repository_url}:latest"
+    essential = true
+    portMappings = [{
+      containerPort = 8080
+      hostPort      = 8080
+    }]
+  }])
+}
+
+resource "aws_ecs_service" "main" {
+  name            = "danilagsi-service"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.app.arn
+  desired_count   = 1
+  launch_type     = "FARGATE"
+
+  network_configuration {
+    subnets          = [aws_subnet.public.id]
+    security_groups  = [aws_security_group.ecs_sg.id]
+    assign_public_ip = true
+  }
+}
+
 
 Шаг 4. Настраиваем автоматизацию (GitHub Actions)
 
@@ -193,58 +291,47 @@ Use code with caution.
 
 Этап 4. Запуск контейнера в интернете (AWS App Runner)
 
-Теперь, когда образ физически лежит в ECR, мы можем добавить в Terraform создание самого сервиса, который запустит этот контейнер и даст публичный HTTPS-адрес.
-Добавь в конец файла terraform/main.tf следующий код:
-hcl
-# Роль, позволяющая App Runner скачивать образы из ECR
-resource "aws_iam_role" "apprunner_ecr_role" {
-  name = "danilagsi-apprunner-ecr-role"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
-      Principal = {
-        Service = "https://amazonaws.com"
-      }
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "apprunner_ecr_policy" {
-  role       = aws_iam_role.apprunner_ecr_role.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess"
-}
-
-# Сам сервис, запускающий наш контейнер
-resource "aws_apprunner_service" "web_app" {
-  service_name = "danilagsi-hello-service"
-
-  source_configuration {
-    authentication_configuration {
-      access_role_arn = aws_iam_role.apprunner_ecr_role.arn
-    }
-    image_repository {
-      image_configuration {
-        port = "8080"
-      }
-      image_identifier      = "${aws_ecr_repository.app_repo.repository_url}:latest"
-      image_repository_type = "ECR"
-    }
-    auto_deployments_enabled = true # Автообновление при новом пуше в ECR!
-  }
-}
-
-output "live_app_url" {
-  value = "https://${aws_apprunner_service.web_app.service_url}"
-}
-Use code with caution.
 Примени изменения:
 bash
 cd terraform
 terraform apply -auto-approve
 Use code with caution.
-Через 2–3 минуты Terraform выведет live_app_url. Перейди по этой ссылке — твоё приложение работает в облаке AWS. Более того, благодаря параметру auto_deployments_enabled = true, при любом следующем изменении кода и git push сервис сам обновится через пару минут.
-(Важно: после того как наиграешься, не забудь выполнить terraform destroy -auto-approve в папке terraform, чтобы AWS не списывал деньги за работающий сервис).
-На каком из этих этапов ты сейчас находишься или нужна ли помощь с настройкой прав в AWS / первым запуском Terraform?
+
+
+Сработала та же самая автозамена в браузере — при копировании ecs-tasks превратилось в https://amazonaws.com.
+Исправляем в один клик через PowerShell (разбивая строку на куски, чтобы браузер не превратил её в ссылку):
+powershell
+$bad = "https:" + "//amazonaws.com"
+$good = "ecs-tasks." + "amazonaws.com"
+(Get-Content main.tf).Replace($bad, $good) | Set-Content main.tf
+terraform apply -auto-approve
+
+
+
+1. Просто подожди ещё пару минут, пока в терминале не появится зелёная надпись Apply complete! и готовая ссылка в строке live_app_url = "https://...".
+2. Открой эту ссылку в браузере и нажми кнопку «ОК» — ты увидишь свой работающий в облаке микросервис.
+3. Бонус-проверка настоящего CI/CD: Попробуй поменять текст в файле app.py (например, с 'Привет ОК' на 'Работает через CI/CD!') и сделать git add ., git commit -m "test update", git push. Через ~3 минуты после зелёной галочки в GitHub Actions обнови страницу по ссылке AWS — текст обновится сам без твоего участия.
+(Не забудь в конце, когда закончишь экспериментировать, выполнить terraform destroy -auto-approve в папке terraform, чтобы остановить сервис и не тратить лишние центы на аккаунте AWS).
+
+
+Шаг 1. Как открыть твой работающий сайт в интернете:
+
+1. Зайди в веб-консоль AWS и в правом верхнем углу (слева от имени аккаунта) проверь, что выбран регион N. Virginia (us-east-1).
+2. В поиске сверху введи ECS и открой Elastic Container Service.
+3. Нажми на кластер danilagsi-cluster -> перейди на вкладку Tasks.
+4. Кликни по запущенной задаче (в столбце Task, она должна быть в статусе RUNNING).
+5. В блоке Configuration найди поле Public IP (например, 54.123.45.67).
+6. Открой в браузере адрес: http://ТВОЙ_PUBLIC_IP:8080 (именно http://, не https://) — перед тобой твой микросервис с кнопкой «ОК»!
+
+Шаг 2. Проверяем полный цикл CI/CD (автообновление из GitHub):
+
+Сейчас у тебя в репозитории лежит код, который при нажатии пишет «Привет ОК». Давай проверим, как работает связка GitHub Actions -> AWS:
+1. В файле .github/workflows/deploy.yml убедись, что стоит регион us-east-1 (если там остался eu-central-1, поменяй на us-east-1), и добавь в конец шага с docker push команду перезапуска сервиса в ECS:yaml
+aws ecs update-service --cluster danilagsi-cluster --service danilagsi-service --force-new-deployment --region us-east-1
+Use code with caution.
+2. Поменяй в app.py текст 'Привет ОК' на 'Привет из AWS ECS!'.
+3. Сделай git add ., git commit -m "Update text", git push.
+4. Через пару минут после зелёной галочки в GitHub Actions в ECS запустится новая задача с новым IP-адресом и обновлённым текстом.
+
+
+

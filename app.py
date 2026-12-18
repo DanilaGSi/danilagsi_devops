@@ -8,7 +8,7 @@ HTML = """
 <head><title>DevOps Demo</title></head>
 <body style="font-family: sans-serif; text-align: center; margin-top: 100px;">
     <h1 id="text">Привет</h1>
-    <button onclick="document.getElementById('text').innerText = 'Привет ОК'" style="padding: 10px 20px; font-size: 16px;">ОК</button>
+    <button onclick="document.getElementById('text').innerText = 'Привет изменениям'" style="padding: 10px 20px; font-size: 16px;">Нажми сюда</button>
 </body>
 </html>
 """
